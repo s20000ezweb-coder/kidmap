@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>こどもマップ</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1a1a1a; --muted: #6b6b6b; --line: #e3e3e3;
+    --kid: #e5484d; --me: #2f6fde; --ok: #2e9e5b; --warn: #d9822b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #161616; --fg: #f0f0f0; --muted: #9a9a9a; --line: #2c2c2c; }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+    font-family: -apple-system, "Hiragino Sans", system-ui, sans-serif; }
+  #app { display: flex; flex-direction: column; height: 100%; }
+  #top { padding: calc(env(safe-area-inset-top) + 8px) 12px 8px; border-bottom: 1px solid var(--line); }
+  #row1 { display: flex; align-items: center; gap: 8px; }
+  #status { flex: 1; font-size: 14px; display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
+  .dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); } .dot.ng { background: var(--kid); }
+  button { font: inherit; font-size: 14px; padding: 8px 12px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
+  button.primary { background: var(--me); border-color: var(--me); color: #fff; }
+  button.on { background: var(--fg); color: var(--bg); border-color: var(--fg); }
+  #stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px 8px; margin-top: 8px; }
+  .stat .k { font-size: 11px; color: var(--muted); }
+  .stat .v { font-size: 18px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  #map { flex: 1; }
+  #bottom { display: flex; gap: 6px; padding: 8px 12px calc(env(safe-area-inset-bottom) + 8px);
+    border-top: 1px solid var(--line); overflow-x: auto; }
+  #bottom button { flex: none; }
+  #call { display: none; position: fixed; left: 12px; right: 12px; top: 40%;
+    background: var(--kid); color: #fff; font-size: 22px; text-align: center;
+    padding: 24px 12px; border-radius: 14px; z-index: 1000; }
+  #msg { font-size: 12px; color: var(--muted); margin-top: 4px; min-height: 1em; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="top">
+    <div id="row1">
+      <div id="status"><span class="dot" id="dot"></span><span id="statusText">未接続</span></div>
+      <button class="primary" id="btnConnect">親機に接続</button>
+    </div>
+    <div id="stats">
+      <div class="stat"><div class="k">こどもまで</div><div class="v" id="vDist">--</div></div>
+      <div class="stat"><div class="k">方角</div><div class="v" id="vDir">--</div></div>
+      <div class="stat"><div class="k">最終受信</div><div class="v" id="vAge">--</div></div>
+      <div class="stat"><div class="k">こどものGPS</div><div class="v" id="vFix">--</div></div>
+      <div class="stat"><div class="k">電波 RSSI</div><div class="v" id="vRssi">--</div></div>
+      <div class="stat"><div class="k">受信 / 欠け</div><div class="v" id="vCount">--</div></div>
+    </div>
+    <div id="msg"></div>
+  </div>
+  <div id="map"></div>
+  <div id="bottom">
+    <button id="fBoth" class="on">両方</button>
+    <button id="fKid">こども</button>
+    <button id="fMe">自分</button>
+    <button id="fOff">固定</button>
+    <button id="btnClear">経路を消す</button>
+    <button id="btnGpx">GPX保存</button>
+  </div>
+</div>
+<div id="call">こどもが呼んでいます<br><small>タップで閉じる</small></div>
+
+<script>
+// ===== 親機 ParentBLE.ino と同じ値 =====
+const SERVICE_UUID = "7a1e0001-4b2c-4d8e-9f10-2c6c1a5e0b01";
+const DATA_UUID    = "7a1e0002-4b2c-4d8e-9f10-2c6c1a5e0b01";
+const SEND_INTERVAL_S = 10;     // 子供側の送信間隔
+const STORE_KEY = "kidTrack_v1";
+
+// ===== 地図 =====
+const map = L.map("map", { zoomControl: false }).setView([35.681, 139.767], 15);
+L.control.zoom({ position: "topright" }).addTo(map);
+const gsi = L.tileLayer("https://cyberjapandata.gsi.go.jp/xyz/std/{z}/{x}/{y}.png", {
+  maxZoom: 18, attribution: '<a href="https://maps.gsi.go.jp/development/ichiran.html">国土地理院</a>'
+});
+const osm = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+});
+const photo = L.tileLayer("https://cyberjapandata.gsi.go.jp/xyz/seamlessphoto/{z}/{x}/{y}.jpg", {
+  maxZoom: 18, attribution: '<a href="https://maps.gsi.go.jp/development/ichiran.html">国土地理院</a>'
+});
+// 前回選んだ地図を覚えておく
+const BASES = { "地図": gsi, "航空写真": photo, "OpenStreetMap": osm };
+let baseName = "地図";
+try { const b = localStorage.getItem("kidMapBase"); if (b && BASES[b]) baseName = b; } catch (e) {}
+BASES[baseName].addTo(map);
+map.on("baselayerchange", e => { try { localStorage.setItem("kidMapBase", e.name); } catch (err) {} });
+L.control.layers(BASES, null, { position: "topleft" }).addTo(map);
+
+const css = getComputedStyle(document.documentElement);
+const KID = css.getPropertyValue("--kid").trim() || "#e5484d";
+const ME  = css.getPropertyValue("--me").trim()  || "#2f6fde";
+
+const trackLine = L.polyline([], { color: KID, weight: 4, opacity: 0.7 }).addTo(map);
+const kidMarker = L.circleMarker([0, 0], { radius: 10, color: "#fff", weight: 3, fillColor: KID, fillOpacity: 1 });
+const meMarker  = L.circleMarker([0, 0], { radius: 8,  color: "#fff", weight: 3, fillColor: ME,  fillOpacity: 1 });
+const meAcc     = L.circle([0, 0], { radius: 0, color: ME, weight: 1, fillOpacity: 0.1 });
+let kidShown = false, meShown = false;
+
+// ===== 状態 =====
+let track = [];                // [{lat, lon, t, seq}]
+let kid = null;                // 最新の子供データ
+let me = null;                 // 自分の位置 {lat, lon, acc}
+let lastRxAt = 0;
+let rxCount = 0, lostCount = 0, lastSeq = null;
+let follow = "both";
+let userMovedAt = 0;
+let device = null, dataChar = null;
+let audioCtx = null;
+
+function $(id) { return document.getElementById(id); }
+function msg(t) { $("msg").textContent = t || ""; }
+
+// 保存された経路を読み込む
+try {
+  const s = localStorage.getItem(STORE_KEY);
+  if (s) { track = JSON.parse(s) || []; }
+} catch (e) { track = []; }
+if (track.length) {
+  trackLine.setLatLngs(track.map(p => [p.lat, p.lon]));
+  const p = track[track.length - 1];
+  kidMarker.setLatLng([p.lat, p.lon]).addTo(map); kidShown = true;
+  map.setView([p.lat, p.lon], 16);
+}
+function saveTrack() {
+  try { localStorage.setItem(STORE_KEY, JSON.stringify(track.slice(-5000))); } catch (e) {}
+}
+
+// ===== 計算 =====
+function distM(a, b) {
+  const R = 6371000, toR = Math.PI / 180;
+  const dLat = (b.lat - a.lat) * toR, dLon = (b.lon - a.lon) * toR;
+  const x = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * toR) * Math.cos(b.lat * toR) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(x));
+}
+function bearing(a, b) {
+  const toR = Math.PI / 180;
+  const y = Math.sin((b.lon - a.lon) * toR) * Math.cos(b.lat * toR);
+  const x = Math.cos(a.lat * toR) * Math.sin(b.lat * toR) -
+            Math.sin(a.lat * toR) * Math.cos(b.lat * toR) * Math.cos((b.lon - a.lon) * toR);
+  return (Math.atan2(y, x) / toR + 360) % 360;
+}
+const DIRS = ["北", "北東", "東", "南東", "南", "南西", "西", "北西"];
+function dirName(deg) { return DIRS[Math.round(deg / 45) % 8]; }
+function fmtDist(m) { return m < 1000 ? Math.round(m) + " m" : (m / 1000).toFixed(2) + " km"; }
+
+// ===== 表示更新 =====
+function setStatus(state, text) {
+  $("dot").className = "dot " + state;
+  $("statusText").textContent = text;
+}
+
+function refreshStats() {
+  if (kid && kid.fix && me) {
+    const d = distM(me, kid);
+    $("vDist").textContent = fmtDist(d);
+    $("vDir").textContent = dirName(bearing(me, kid));
+  } else {
+    $("vDist").textContent = "--";
+    $("vDir").textContent = "--";
+  }
+  if (lastRxAt) {
+    const age = Math.floor((Date.now() - lastRxAt) / 1000);
+    $("vAge").textContent = age + " 秒前";
+    $("vAge").style.color = age > SEND_INTERVAL_S * 3 ? KID : "";
+  }
+  if (kid) {
+    $("vFix").textContent = kid.fix ? "OK (" + kid.sats + ")" : "測位中";
+    $("vRssi").textContent = kid.rssi + " dBm";
+  }
+  $("vCount").textContent = rxCount + " / " + lostCount;
+}
+setInterval(refreshStats, 1000);
+
+function doFollow() {
+  if (follow === "off") return;
+  if (Date.now() - userMovedAt < 20000) return;      // 手で動かした直後は20秒待つ
+  const pts = [];
+  if ((follow === "both" || follow === "kid") && kidShown) pts.push(kidMarker.getLatLng());
+  if ((follow === "both" || follow === "me") && meShown) pts.push(meMarker.getLatLng());
+  if (!pts.length) return;
+  autoMoving = true;
+  if (pts.length === 1) map.panTo(pts[0]);
+  else map.fitBounds(L.latLngBounds(pts), { padding: [60, 60], maxZoom: 18 });
+  setTimeout(() => { autoMoving = false; }, 600);
+}
+let autoMoving = false;
+// 手で地図を動かしたら自動追従を一時停止 (プログラムでの移動は除く)
+map.on("dragstart", () => { userMovedAt = Date.now(); });
+map.on("zoomstart", () => { if (!autoMoving) userMovedAt = Date.now(); });
+
+function setFollow(f) {
+  follow = f; userMovedAt = 0;
+  for (const [id, v] of [["fBoth", "both"], ["fKid", "kid"], ["fMe", "me"], ["fOff", "off"]])
+    $(id).classList.toggle("on", v === f);
+  doFollow();
+}
+$("fBoth").onclick = () => setFollow("both");
+$("fKid").onclick  = () => setFollow("kid");
+$("fMe").onclick   = () => setFollow("me");
+$("fOff").onclick  = () => setFollow("off");
+
+// ===== 音 (呼び出し) =====
+function unlockAudio() {
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === "suspended") audioCtx.resume();
+  } catch (e) {}
+}
+function beep(freq, ms, at) {
+  if (!audioCtx) return;
+  const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+  o.frequency.value = freq; g.gain.value = 0.2;
+  o.connect(g); g.connect(audioCtx.destination);
+  const t = audioCtx.currentTime + (at || 0);
+  o.start(t); o.stop(t + ms / 1000);
+}
+function showCall() {
+  $("call").style.display = "block";
+  beep(1500, 200, 0); beep(1500, 200, 0.3); beep(2000, 400, 0.6);
+}
+$("call").onclick = () => { $("call").style.display = "none"; };
+
+// ===== 受信データの処理 (20バイト) =====
+function onData(dv) {
+  if (dv.byteLength < 20) return;
+  const p = {
+    group: dv.getUint16(0, true),
+    id:    dv.getUint8(2),
+    flags: dv.getUint8(3),
+    seq:   dv.getUint16(4, true),
+    lat:   dv.getInt32(6, true) / 1e7,
+    lon:   dv.getInt32(10, true) / 1e7,
+    sats:  dv.getUint8(14),
+    hdop:  dv.getUint8(15) === 255 ? null : dv.getUint8(15) / 10,
+    speed: dv.getUint8(16),
+    course: dv.getUint8(17) * 2,
+    rssi:  dv.getInt8(18),
+    snr:   dv.getInt8(19) / 4,
+  };
+  p.fix = (p.flags & 1) === 1;
+  p.call = (p.flags & 2) === 2;
+
+  if (lastSeq !== null && p.seq === lastSeq) return;           // 同じデータ (接続直後の読み出し) は無視
+  if (lastSeq !== null) {
+    const gap = (p.seq - lastSeq + 65536) % 65536;
+    if (gap > 1 && gap < 1000) lostCount += gap - 1;
+  }
+  lastSeq = p.seq;
+  rxCount++;
+  lastRxAt = Date.now();
+  kid = p;
+
+  if (p.fix) {
+    kidMarker.setLatLng([p.lat, p.lon]);
+    if (!kidShown) { kidMarker.addTo(map); kidShown = true; map.setView([p.lat, p.lon], 17); }
+    track.push({ lat: p.lat, lon: p.lon, t: Date.now(), seq: p.seq });
+    trackLine.addLatLng([p.lat, p.lon]);
+    saveTrack();
+    doFollow();
+  }
+  if (p.call) showCall();
+  refreshStats();
+}
+
+// ===== Bluetooth =====
+async function connect() {
+  unlockAudio();
+  requestWakeLock();
+  if (!navigator.bluetooth) {
+    msg("このブラウザはBluetoothに未対応です。iPhoneでは「Bluefy」アプリで開いてください。");
+    return;
+  }
+  try {
+    if (!device) {
+      device = await navigator.bluetooth.requestDevice({
+        filters: [{ services: [SERVICE_UUID] }],
+        optionalServices: [SERVICE_UUID],
+      });
+      device.addEventListener("gattserverdisconnected", onDisconnected);
+    }
+    setStatus("warn", "接続中…");
+    const server = await device.gatt.connect();
+    const svc = await server.getPrimaryService(SERVICE_UUID);
+    dataChar = await svc.getCharacteristic(DATA_UUID);
+    dataChar.addEventListener("characteristicvaluechanged", e => onData(e.target.value));
+    await dataChar.startNotifications();
+    setStatus("ok", "接続済み: " + (device.name || "親機"));
+    $("btnConnect").textContent = "再接続";
+    msg("");
+    try { onData(await dataChar.readValue()); } catch (e) {}   // 最新の1件をすぐ表示
+  } catch (e) {
+    setStatus("ng", "接続できません");
+    msg(String(e && e.message || e));
+  }
+}
+let reconnectTimer = null;
+function onDisconnected() {
+  setStatus("ng", "切断 — 再接続を試しています");
+  clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(async () => {
+    if (device && !device.gatt.connected) {
+      try { await connect(); } catch (e) {}
+      if (!device.gatt.connected) onDisconnected();
+    }
+  }, 3000);
+}
+$("btnConnect").onclick = connect;
+
+// ===== 自分の位置 =====
+if ("geolocation" in navigator) {
+  navigator.geolocation.watchPosition(pos => {
+    me = { lat: pos.coords.latitude, lon: pos.coords.longitude, acc: pos.coords.accuracy };
+    meMarker.setLatLng([me.lat, me.lon]);
+    meAcc.setLatLng([me.lat, me.lon]).setRadius(me.acc || 0);
+    if (!meShown) { meAcc.addTo(map); meMarker.addTo(map); meShown = true; if (!kidShown) map.setView([me.lat, me.lon], 16); }
+    doFollow();
+    refreshStats();
+  }, err => {
+    msg("自分の位置が取れません: " + err.message);
+  }, { enableHighAccuracy: true, maximumAge: 2000, timeout: 20000 });
+}
+
+// ===== 画面を消さない (対応ブラウザのみ) =====
+let wakeLock = null;
+async function requestWakeLock() {
+  try { if ("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen"); } catch (e) {}
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") requestWakeLock();
+});
+
+// ===== 経路の操作 =====
+$("btnClear").onclick = () => {
+  if (!confirm("これまでの経路を消しますか？")) return;
+  track = []; trackLine.setLatLngs([]); saveTrack();
+};
+$("btnGpx").onclick = () => {
+  if (!track.length) { msg("経路がまだありません"); return; }
+  const pts = track.map(p =>
+    `<trkpt lat="${p.lat.toFixed(7)}" lon="${p.lon.toFixed(7)}"><time>${new Date(p.t).toISOString()}</time></trkpt>`
+  ).join("\n");
+  const gpx = `<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="kid_map" xmlns="http://www.topografix.com/GPX/1/1">
+<trk><name>こどもの経路</name><trkseg>
+${pts}
+</trkseg></trk></gpx>`;
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([gpx], { type: "application/gpx+xml" }));
+  a.download = "kid_track_" + new Date().toISOString().slice(0, 10) + ".gpx";
+  document.body.appendChild(a); a.click(); a.remove();
+};
+
+refreshStats();
+</script>
+</body>
+</html>
